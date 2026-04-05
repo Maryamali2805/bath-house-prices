@@ -1,0 +1,11 @@
+# Bath House Prices Dashboard — Python dependencies
+# Install with: pip install -r requirements.txt
+
+streamlit>=1.35.0
+plotly>=5.22.0
+pandas>=2.2.0
+numpy>=1.26.0
+statsmodels>=0.14.0
+pyreadr>=0.5.0
+pygam>=0.9.1
+scipy>=1.13.0

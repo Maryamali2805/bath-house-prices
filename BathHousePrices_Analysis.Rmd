@@ -1,0 +1,1305 @@
+---
+title: "Statistical Modelling of Bath Residential Sale Prices"
+subtitle: "Exploratory Analysis, Linear, Polynomial, and GAM Regression"
+author: "MSc Statistics"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    number_sections: yes
+    toc: yes
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+    code_download: yes
+    fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  warning   = FALSE,
+  message   = FALSE,
+  out.width = "100%",
+  fig.align = "center",
+  fig.retina = 2,
+  dpi       = 150
+)
+```
+
+---
+
+# Introduction {.unnumbered}
+
+This report investigates the determinants of residential sale prices in Bath
+using a dataset of $n = 350$ property transactions from 2022. The central
+analytical question is: **which property characteristics drive sale price,
+and by how much?** The available predictors are `Bedrooms` (count),
+`LivingArea` (sq ft), `Garden` (factor: No/Yes), `GarageCars` (number of
+parking spaces), and `DistFromSchool` (km to nearest school).
+
+The analysis proceeds in five stages:
+
+1. **Exploratory Data Analysis** — distributions, predictor–response
+   relationships, and collinearity
+2. **Simple Linear Regression** — marginal predictive power of each variable
+3. **Multiple Linear Regression** — joint estimation of partial effects, model
+   selection via AIC, BIC, and adjusted R²
+4. **Non-Linear Extensions** — polynomial regression and Generalised Additive
+   Models (GAMs) to test whether flexible functional forms improve fit
+5. **Model Diagnostics** — residual analysis, formal assumption tests, and
+   influence diagnostics
+
+---
+
+# Setup
+
+```{r libraries}
+library(tidyverse)
+library(ggplot2)
+library(patchwork)
+library(kableExtra)
+library(broom)
+library(modelr)
+library(mgcv)
+library(corrplot)
+library(car)        # for vif()
+library(lmtest)     # for bptest()
+library(scales)
+library(gratia)     # for draw() on GAM smooths
+
+# Consistent colour palette
+col_blue <- "#2C7BB6"
+col_red  <- "#D7191C"
+col_orng <- "#F77F00"
+col_grn  <- "#1A9641"
+```
+
+```{r load-data}
+load("BathHousePrices.rda")
+
+# Ensure Garden is an ordered factor for clean plotting
+BathHousePrices <- BathHousePrices %>%
+  mutate(Garden = factor(Garden, levels = c("No", "Yes")))
+```
+
+---
+
+# Data: Bath House Prices {#eda}
+
+## Data Overview
+
+```{r data-glimpse}
+glimpse(BathHousePrices)
+```
+
+```{r summary-stats}
+cont_summary <- BathHousePrices %>%
+  select(SalePrice, LivingArea, DistFromSchool, Bedrooms, GarageCars) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  group_by(Variable) %>%
+  summarise(
+    n      = n(),
+    Min    = min(Value),
+    Q1     = quantile(Value, 0.25),
+    Median = median(Value),
+    Mean   = round(mean(Value), 2),
+    Q3     = quantile(Value, 0.75),
+    Max    = max(Value),
+    SD     = round(sd(Value), 2),
+    Skewness = round((mean(Value) - median(Value)) / sd(Value), 3),
+    .groups = "drop"
+  )
+
+kable(
+  cont_summary,
+  caption   = "Table 1: Descriptive statistics for continuous variables",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+```{r garden-table}
+BathHousePrices %>%
+  count(Garden) %>%
+  mutate(
+    Proportion = round(n / sum(n), 3),
+    Percent    = scales::percent(Proportion, accuracy = 0.1)
+  ) %>%
+  kable(caption = "Table 2: Distribution of Garden (binary predictor)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+The dataset contains **350 Bath property transactions** from 2022. Sale prices
+range from £222,500 to £1,000,000 with mean £581,343 (Table 1). The
+distribution of `Bedrooms` is heavily concentrated: 97% of properties have 1
+or 2 bedrooms, which limits this variable's discriminatory power. `LivingArea`
+spans 650–4,279 sq ft and `DistFromSchool` 0.47–11.94 km. Ninety-one percent
+of properties have a large garden, creating a moderately imbalanced binary
+predictor (Table 2).
+
+---
+
+## Distribution of the Response Variable
+
+```{r price-dist, fig.width=14, fig.height=7}
+skew_raw <- (mean(BathHousePrices$SalePrice) - median(BathHousePrices$SalePrice)) /
+              sd(BathHousePrices$SalePrice)
+skew_log <- (mean(log(BathHousePrices$SalePrice)) -
+               median(log(BathHousePrices$SalePrice))) /
+              sd(log(BathHousePrices$SalePrice))
+
+p_hist <- ggplot(BathHousePrices, aes(x = SalePrice)) +
+  geom_histogram(bins = 30, fill = col_blue, colour = "white", alpha = 0.85) +
+  geom_density(
+    aes(y = after_stat(count) * diff(range(SalePrice)) / 30),
+    colour = col_orng, linewidth = 0.9, linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = mean(BathHousePrices$SalePrice),
+    colour = col_red, linetype = "dashed", linewidth = 0.8
+  ) +
+  geom_vline(
+    xintercept = median(BathHousePrices$SalePrice),
+    colour = col_grn, linetype = "dotted", linewidth = 0.8
+  ) +
+  scale_x_continuous(labels = comma) +
+  annotate("text", x = 450000, y = 55,
+           label = paste0("Pearson skewness = ", round(skew_raw, 3)),
+           size = 4.5, hjust = 0) +
+  labs(
+    title    = "Distribution of Sale Price",
+    subtitle = "Red dashed = mean  |  Green dotted = median  |  Orange dashed = density",
+    x = "Sale Price (£)", y = "Count"
+  ) +
+  theme_bw(base_size = 13)
+
+p_log <- ggplot(BathHousePrices, aes(x = log(SalePrice))) +
+  geom_histogram(bins = 30, fill = col_blue, colour = "white", alpha = 0.85) +
+  geom_vline(
+    xintercept = mean(log(BathHousePrices$SalePrice)),
+    colour = col_red, linetype = "dashed", linewidth = 0.8
+  ) +
+  annotate("text", x = 12.9, y = 45,
+           label = paste0("Pearson skewness = ", round(skew_log, 3)),
+           size = 4.5, hjust = 0) +
+  labs(
+    title    = "Distribution of log(Sale Price)",
+    subtitle = "Log transformation assessed but not adopted (see text)",
+    x = "log(Sale Price)", y = "Count"
+  ) +
+  theme_bw(base_size = 13)
+
+p_hist + p_log
+```
+
+Sale price is approximately **symmetrically distributed** (Pearson skewness =
+`r round(skew_raw, 3)`). The log-transformed response has skewness
+`r round(skew_log, 3)`, which is not materially smaller. A log transformation
+is most beneficial when the distribution has a pronounced right tail
+(|skewness| > 0.5); neither condition is strongly met here. Accordingly, we
+proceed on the **original £ scale**: every regression coefficient then
+represents a direct pound effect, which is easier to communicate to a
+non-technical audience than a percentage multiplier.
+
+---
+
+## Distributions of Continuous Predictors
+
+```{r predictor-dists, fig.width=14, fig.height=12}
+make_pred_hist <- function(var, label, fill_col = col_blue) {
+  ggplot(BathHousePrices, aes(x = .data[[var]])) +
+    geom_histogram(bins = 25, fill = fill_col, colour = "white", alpha = 0.85) +
+    labs(title = paste("Distribution of", label), x = label, y = "Count") +
+    theme_bw(base_size = 12)
+}
+
+p_la    <- make_pred_hist("LivingArea",     "Living Area (sq ft)")
+p_dist  <- make_pred_hist("DistFromSchool", "Distance from School (km)")
+p_bed   <- make_pred_hist("Bedrooms",       "Bedrooms")
+p_gc    <- make_pred_hist("GarageCars",     "Garage Cars")
+
+(p_la + p_dist) / (p_bed + p_gc)
+```
+
+`LivingArea` and `DistFromSchool` are approximately unimodal and right-skewed.
+`Bedrooms` and `GarageCars` are discrete, with most mass on 1–2 values. The
+limited spread of `Bedrooms` (97% at 1–2) will constrain its regression
+coefficient's precision.
+
+---
+
+## Predictor–Response Relationships
+
+```{r scatter-plots, fig.width=14, fig.height=14}
+make_scatter <- function(xvar, xlabel) {
+  ggplot(BathHousePrices, aes(x = .data[[xvar]], y = SalePrice)) +
+    geom_point(alpha = 0.35, colour = col_blue, size = 1.5) +
+    geom_smooth(method = "lm",    colour = col_red,  se = TRUE,
+                linewidth = 1.1) +
+    geom_smooth(method = "loess", colour = col_orng, se = FALSE,
+                linewidth = 1.0, linetype = "dashed") +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title    = paste("Sale Price vs", xlabel),
+      subtitle = "Red = linear fit (±95% CI)  |  Orange dashed = LOESS",
+      x = xlabel, y = "Sale Price (£)"
+    ) +
+    theme_bw(base_size = 12)
+}
+
+p_sla  <- make_scatter("LivingArea",     "Living Area (sq ft)")
+p_sds  <- make_scatter("DistFromSchool", "Distance from School (km)")
+p_sbed <- make_scatter("Bedrooms",       "Bedrooms")
+p_sgc  <- make_scatter("GarageCars",     "Garage Cars")
+
+(p_sla + p_sds) / (p_sbed + p_sgc)
+```
+
+`LivingArea` and `DistFromSchool` show the strongest positive associations
+with sale price. The LOESS curve closely follows the linear fit in both cases,
+supporting linearity for these predictors. `GarageCars` has a moderate
+positive association, also approximately linear. `Bedrooms` shows a weak
+positive marginal association; the LOESS curve suggests minor curvature at
+extreme values, but these categories are sparsely populated.
+
+```{r garden-boxplot, fig.width=8, fig.height=7}
+garden_means <- BathHousePrices %>%
+  group_by(Garden) %>%
+  summarise(mean_price = mean(SalePrice), .groups = "drop")
+
+ggplot(BathHousePrices, aes(x = Garden, y = SalePrice, fill = Garden)) +
+  geom_boxplot(alpha = 0.7, outlier.colour = "grey30", outlier.size = 1.8) +
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 5,
+               colour = "black") +
+  scale_y_continuous(labels = comma) +
+  scale_fill_manual(values = c("No" = "#E07070", "Yes" = col_blue)) +
+  labs(
+    title    = "Sale Price by Garden Status",
+    subtitle = "Diamond = group mean; whiskers = 1.5 × IQR",
+    x = "Large Garden", y = "Sale Price (£)"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+Properties **with** a large garden have a substantially higher mean sale price
+(£612,288) than those without (£273,828) — a raw difference of ~£338,000. The
+no-garden subgroup ($n = 32$) also shows considerably lower variability,
+partly because these are mostly compact city-centre flats.
+
+---
+
+## Correlation Among Continuous Variables
+
+```{r correlation-table}
+cont_vars <- BathHousePrices %>%
+  select(SalePrice, LivingArea, DistFromSchool, GarageCars, Bedrooms)
+
+cor_mat <- round(cor(cont_vars), 3)
+
+kable(
+  cor_mat,
+  caption = "Table 3: Pearson correlation matrix for continuous variables"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+```{r corrplot, fig.width=7, fig.height=6}
+corrplot(
+  cor_mat,
+  method   = "color",
+  type     = "upper",
+  addCoef.col = "black",
+  tl.col   = "black",
+  tl.srt   = 45,
+  col      = colorRampPalette(c(col_red, "white", col_blue))(200),
+  title    = "Correlation Matrix",
+  mar      = c(0, 0, 1.5, 0)
+)
+```
+
+`LivingArea` and `DistFromSchool` are strongly correlated ($r = 0.80$,
+Table 3). `Bedrooms` is moderately correlated with `LivingArea` ($r = 0.50$)
+and `GarageCars` ($r = 0.43$). These collinearities mean that partial effects
+in the multiple regression will differ from the marginal simple-regression
+effects, and coefficient estimates will carry somewhat reduced precision.
+Variance Inflation Factors (VIF) are examined in the diagnostics section.
+
+---
+
+# Simple Linear Regression {#slr}
+
+Before constructing a joint model, each predictor is fitted individually to
+rank marginal predictive power. For a continuous predictor $x_j$, the model is
+
+$$
+\mathbb{E}[\text{SalePrice}_i \mid x_{ji}] = \beta_0 + \beta_1 x_{ji},
+\quad i = 1,\ldots,350
+$$
+
+and for the binary predictor `Garden` (0 = No, 1 = Yes):
+
+$$
+\mathbb{E}[\text{SalePrice}_i \mid \text{Garden}_i] = \beta_0 +
+\beta_1\,\mathbf{1}[\text{Garden}_i = \text{Yes}]
+$$
+
+```{r slr-fits}
+slr_la   <- lm(SalePrice ~ LivingArea,     data = BathHousePrices)
+slr_dist <- lm(SalePrice ~ DistFromSchool, data = BathHousePrices)
+slr_gc   <- lm(SalePrice ~ GarageCars,     data = BathHousePrices)
+slr_bed  <- lm(SalePrice ~ Bedrooms,       data = BathHousePrices)
+slr_gard <- lm(SalePrice ~ Garden,         data = BathHousePrices)
+```
+
+```{r slr-r2-table}
+r2_table <- tibble(
+  Predictor       = c("LivingArea", "DistFromSchool", "Garden",
+                      "GarageCars", "Bedrooms"),
+  `R²`            = c(glance(slr_la)$r.squared,   glance(slr_dist)$r.squared,
+                      glance(slr_gard)$r.squared,  glance(slr_gc)$r.squared,
+                      glance(slr_bed)$r.squared),
+  `Adj R²`        = c(glance(slr_la)$adj.r.squared,  glance(slr_dist)$adj.r.squared,
+                      glance(slr_gard)$adj.r.squared, glance(slr_gc)$adj.r.squared,
+                      glance(slr_bed)$adj.r.squared),
+  `Residual SE (£)` = c(glance(slr_la)$sigma,  glance(slr_dist)$sigma,
+                        glance(slr_gard)$sigma, glance(slr_gc)$sigma,
+                        glance(slr_bed)$sigma),
+  AIC             = c(AIC(slr_la), AIC(slr_dist), AIC(slr_gard),
+                      AIC(slr_gc), AIC(slr_bed)),
+  BIC             = c(BIC(slr_la), BIC(slr_dist), BIC(slr_gard),
+                      BIC(slr_gc), BIC(slr_bed))
+) %>%
+  arrange(desc(`R²`)) %>%
+  mutate(
+    across(c(`R²`, `Adj R²`),     ~round(., 4)),
+    `Residual SE (£)` = round(`Residual SE (£)`, 0),
+    AIC = round(AIC, 1),
+    BIC = round(BIC, 1)
+  )
+
+kable(
+  r2_table,
+  caption = "Table 4: Simple linear regression — goodness-of-fit metrics by predictor",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+```{r slr-coef-table}
+make_slr_row <- function(model, predictor_label, slope_label) {
+  cf <- tidy(model)
+  tibble(
+    Predictor      = predictor_label,
+    `Intercept (£)` = round(cf$estimate[1], 0),
+    Slope          = round(cf$estimate[2], 2),
+    `Slope units`  = slope_label,
+    `SE (slope)`   = round(cf$std.error[2], 2),
+    `t value`      = round(cf$statistic[2], 3),
+    `p value`      = format.pval(cf$p.value[2], digits = 3, eps = 0.001)
+  )
+}
+
+slr_all <- bind_rows(
+  make_slr_row(slr_la,   "LivingArea",     "£ per sq ft"),
+  make_slr_row(slr_dist, "DistFromSchool", "£ per km"),
+  make_slr_row(slr_gard, "Garden (Yes)",   "£ premium"),
+  make_slr_row(slr_gc,   "GarageCars",     "£ per space"),
+  make_slr_row(slr_bed,  "Bedrooms",       "£ per bedroom")
+)
+
+kable(
+  slr_all,
+  caption = "Table 5: Simple linear regression — coefficient estimates",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+`LivingArea` is the single strongest marginal predictor ($R^2 = 0.637$):
+each additional square foot adds approximately £201 to price.
+`DistFromSchool` is second ($R^2 = 0.553$), with each extra km worth ~£69,928
+— a counterintuitive positive sign likely reflecting Bath's urban geography,
+where large suburban properties sit further from city schools.
+`Garden` alone explains 57.8% of price variation, with a raw premium of ~£338,000.
+`GarageCars` has a moderate positive slope (~£75,564 per space), while
+`Bedrooms` is the weakest predictor ($R^2 = 0.050$), partly because 97% of
+properties have only 1–2 bedrooms. All slopes are significant at $p < 0.001$.
+These marginal effects will change substantially in the multiple regression.
+
+---
+
+# Multiple Linear Regression {#mlr}
+
+## Model Specification and Candidate Models
+
+Multiple regression estimates partial effects — the contribution of each
+predictor *after accounting for all others*. The full additive model is
+
+$$
+\mathbb{E}[\text{SalePrice}_i] = \beta_0
+  + \beta_1\,\text{Bedrooms}_i
+  + \beta_2\,\text{LivingArea}_i
+  + \beta_3\,\text{GarageCars}_i
+  + \beta_4\,\mathbf{1}[\text{Garden}_i=\text{Yes}]
+  + \beta_5\,\text{DistFromSchool}_i
+$$
+
+Four nested models are compared to select the best specification using
+**adjusted R²**, **AIC** (penalises for number of parameters), and
+**BIC** (stronger penalty; favours parsimony for larger $n$):
+
+```{r mlr-models}
+m1 <- lm(SalePrice ~ LivingArea,
+         data = BathHousePrices)
+
+m2 <- lm(SalePrice ~ LivingArea + GarageCars + Garden,
+         data = BathHousePrices)
+
+m3 <- lm(SalePrice ~ Bedrooms + LivingArea + GarageCars + Garden + DistFromSchool,
+         data = BathHousePrices)
+
+m4 <- lm(SalePrice ~ LivingArea + GarageCars + Garden + DistFromSchool,
+         data = BathHousePrices)
+```
+
+```{r mlr-comparison}
+model_comp <- tibble(
+  Model            = c("M1: LivingArea only",
+                       "M2: + GarageCars + Garden",
+                       "M3: Full (all 5 predictors)",
+                       "M4: M3 without Bedrooms"),
+  `No. predictors` = c(1, 3, 5, 4),
+  `R²`             = c(glance(m1)$r.squared, glance(m2)$r.squared,
+                       glance(m3)$r.squared, glance(m4)$r.squared),
+  `Adj R²`         = c(glance(m1)$adj.r.squared, glance(m2)$adj.r.squared,
+                       glance(m3)$adj.r.squared, glance(m4)$adj.r.squared),
+  `Res. SE (£)`    = c(glance(m1)$sigma, glance(m2)$sigma,
+                       glance(m3)$sigma, glance(m4)$sigma),
+  AIC              = c(AIC(m1), AIC(m2), AIC(m3), AIC(m4)),
+  BIC              = c(BIC(m1), BIC(m2), BIC(m3), BIC(m4))
+) %>%
+  mutate(
+    across(c(`R²`, `Adj R²`), ~round(., 4)),
+    `Res. SE (£)` = round(`Res. SE (£)`, 0),
+    AIC = round(AIC, 1),
+    BIC = round(BIC, 1)
+  )
+
+kable(
+  model_comp,
+  caption = "Table 6: Candidate model comparison — adjusted R², AIC, and BIC",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  ) %>%
+  row_spec(3, bold = TRUE, background = "#EAF4FB") %>%
+  footnote(
+    general = "Bold row = preferred model. Lower AIC/BIC = better fit penalised for complexity."
+  )
+```
+
+**M3 (full model)** achieves the highest adjusted $R^2 = 0.886$ and the
+lowest AIC, making it the preferred specification on information-criterion
+grounds. BIC, which penalises more strongly for additional parameters, also
+favours M3. Although `Bedrooms` is collinear with `LivingArea`, its partial
+effect is statistically significant (see Section 4.2), meaningfully reduces
+residual SE from £44,351 (M4) to £43,428, and lowers AIC by 13.7 units — a
+decisive improvement under the conventional threshold of $\Delta\text{AIC} = 2$.
+We therefore select **M3** as the final linear model.
+
+---
+
+## Full Model Coefficients and Interpretation
+
+```{r m3-coefs}
+kable(
+  tidy(m3) %>%
+    mutate(
+      term = recode(term,
+                    "(Intercept)" = "Intercept",
+                    "GardenYes"   = "Garden: Yes (vs No)"),
+      across(where(is.numeric), ~round(., 3)),
+      Sig = case_when(
+        p.value < 0.001 ~ "***",
+        p.value < 0.01  ~ "**",
+        p.value < 0.05  ~ "*",
+        TRUE            ~ ""
+      )
+    ) %>%
+    select(term, estimate, std.error, statistic, p.value, Sig),
+  col.names = c("Term", "Estimate (£)", "Std. Error", "t value", "p value", ""),
+  caption   = "Table 7: M3 — coefficient estimates",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  ) %>%
+  footnote(
+    general = "R² = 0.888 | Adj R² = 0.886 | Residual SE = £43,428 | n = 350"
+  )
+```
+
+All five predictors are statistically significant ($p < 0.001$). The partial
+effects (holding all other variables constant) are:
+
+- **Garden (Yes):** The single largest driver — a large garden adds ~**£209,000**
+  to price. This large premium reflects both the rarity of outdoor space in
+  Bath's dense city-centre stock and the general preference for family-sized
+  suburban homes.
+- **Living Area:** Each additional square foot adds ~**£125**. The coefficient
+  is lower than the SLR estimate (£201) because `DistFromSchool` now absorbs
+  part of the variability previously attributed to `LivingArea` alone.
+- **Garage Cars:** Each additional parking space contributes ~**£32,000** —
+  parking is at a significant premium in Bath due to the city's restricted road
+  network and heritage conservation constraints.
+- **Distance from School:** Each extra km adds ~**£10,000**. The positive sign
+  mirrors the SLR finding and reflects Bath's urban geography: larger,
+  higher-value properties tend to sit in more suburban locations further from
+  city schools.
+- **Bedrooms:** An additional bedroom *decreases* price by ~**£22,000**
+  conditional on living area. This counterintuitive sign is a well-documented
+  phenomenon in UK urban property markets: for a fixed total floor area, more
+  bedrooms implies smaller individual rooms, reducing buyer appeal.
+
+---
+
+## Visualising Predicted Values
+
+```{r predictions-plot, fig.width=14, fig.height=7}
+# Predictions across LivingArea range, by Garden status
+pred_grid <- BathHousePrices %>%
+  data_grid(
+    LivingArea     = seq_range(LivingArea, n = 100),
+    Garden         = c("No", "Yes"),
+    Bedrooms       = median(BathHousePrices$Bedrooms),
+    GarageCars     = median(BathHousePrices$GarageCars),
+    DistFromSchool = median(BathHousePrices$DistFromSchool)
+  ) %>%
+  add_predictions(m3, var = "pred")
+
+p_pred <- ggplot() +
+  geom_point(data = BathHousePrices,
+             aes(x = LivingArea, y = SalePrice, colour = Garden),
+             alpha = 0.35, size = 1.8) +
+  geom_line(data = pred_grid,
+            aes(x = LivingArea, y = pred, colour = Garden),
+            linewidth = 1.3) +
+  scale_colour_manual(values = c("No" = col_red, "Yes" = col_blue)) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "M3: Predicted Sale Price vs Living Area by Garden Status",
+    subtitle = "Bedrooms, GarageCars, DistFromSchool fixed at median",
+    x = "Living Area (sq ft)", y = "Sale Price (£)", colour = "Large Garden"
+  ) +
+  theme_bw(base_size = 13)
+
+m3_aug <- augment(m3)
+
+p_obs_fit <- ggplot(m3_aug, aes(x = .fitted, y = SalePrice)) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.8) +
+  geom_abline(intercept = 0, slope = 1,
+              colour = col_red, linetype = "dashed", linewidth = 0.9) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "Observed vs Fitted Sale Price (M3)",
+    subtitle = "Dashed line = perfect prediction",
+    x = "Fitted Values (£)", y = "Observed Sale Price (£)"
+  ) +
+  theme_bw(base_size = 13)
+
+p_pred + p_obs_fit
+```
+
+The left panel shows that, for any given living area, the garden premium
+shifts the predicted line upward by ~£209,000, with both groups following a
+similar slope (the absence of an interaction, tested formally below).
+The right panel shows tight clustering around the identity line, confirming
+that M3's predictions are well-calibrated across the price range, with
+marginally wider scatter at lower fitted values, consistent with the mild
+heteroscedasticity discussed in Section 6.
+
+---
+
+# Non-Linear Model Extensions {#nonlinear}
+
+The EDA suggests approximately linear predictor–response relationships, but
+this should be formally tested. Two more flexible specifications are compared
+against M3:
+
+1. **M5 (Polynomial)** — adds a quadratic term for `LivingArea`
+2. **M6 (GAM)** — penalised regression splines on `LivingArea` and
+   `DistFromSchool`, allowing data-driven non-linearity
+
+---
+
+## Polynomial Regression (M5)
+
+Extending M3 with a quadratic term for `LivingArea` tests whether the
+price–area relationship is concave or convex:
+
+$$
+\mathbb{E}[\text{SalePrice}_i] = \beta_0
+  + \beta_1\,\text{Bedrooms}_i
+  + \beta_2\,\text{LivingArea}_i
+  + \beta_3\,\text{LivingArea}_i^2
+  + \beta_4\,\text{GarageCars}_i
+  + \beta_5\,\mathbf{1}[\text{Garden}_i=\text{Yes}]
+  + \beta_6\,\text{DistFromSchool}_i
+$$
+
+```{r poly-model}
+m5 <- lm(
+  SalePrice ~ Bedrooms + poly(LivingArea, 2, raw = TRUE) +
+    GarageCars + Garden + DistFromSchool,
+  data = BathHousePrices
+)
+
+anova_poly <- anova(m3, m5)
+
+kable(
+  tidy(anova_poly) %>% mutate(across(where(is.numeric), ~round(., 4))),
+  caption = "Table 8: ANOVA — M3 (linear) vs M5 (polynomial LivingArea)"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  )
+```
+
+```{r poly-coefs}
+kable(
+  tidy(m5) %>%
+    mutate(
+      term = recode(term,
+                    "(Intercept)"                          = "Intercept",
+                    "poly(LivingArea, 2, raw = TRUE)1"    = "LivingArea",
+                    "poly(LivingArea, 2, raw = TRUE)2"    = "LivingArea²",
+                    "GardenYes"                           = "Garden: Yes"),
+      across(where(is.numeric), ~round(., 5)),
+      Sig = case_when(
+        p.value < 0.001 ~ "***",
+        p.value < 0.01  ~ "**",
+        p.value < 0.05  ~ "*",
+        TRUE            ~ ""
+      )
+    ) %>%
+    select(term, estimate, std.error, statistic, p.value, Sig),
+  col.names = c("Term", "Estimate", "Std. Error", "t value", "p value", ""),
+  caption   = "Table 9: M5 — polynomial model coefficient estimates"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+The quadratic term (`LivingArea²`) is **not statistically significant**
+($p > 0.05$), and the nested ANOVA confirms that M5 provides no significant
+improvement over M3 ($F$-test). The linear specification for `LivingArea`
+is adequate, consistent with the EDA LOESS curves in Section 2.3.
+
+---
+
+## Generalised Additive Model (M6)
+
+A GAM replaces parametric terms with flexible smooth functions $f(\cdot)$,
+estimated using penalised regression splines. The model takes the form
+
+$$
+\mathbb{E}[\text{SalePrice}_i] = \beta_0
+  + \beta_1\,\text{Bedrooms}_i
+  + f_1(\text{LivingArea}_i)
+  + \beta_2\,\text{GarageCars}_i
+  + \beta_3\,\mathbf{1}[\text{Garden}_i=\text{Yes}]
+  + f_2(\text{DistFromSchool}_i)
+$$
+
+where $f_1(\cdot)$ and $f_2(\cdot)$ are thin-plate regression splines fitted
+by REML. The penalty on each spline automatically selects the degree of
+smoothness, collapsing to a linear term when the data support no additional
+curvature.
+
+```{r gam-model}
+m6 <- gam(
+  SalePrice ~ Bedrooms + s(LivingArea, k = 10) + GarageCars +
+    Garden + s(DistFromSchool, k = 10),
+  data   = BathHousePrices,
+  method = "REML"
+)
+```
+
+```{r gam-edf}
+gam_sum <- summary(m6)
+
+smooth_table <- as.data.frame(gam_sum$s.table) %>%
+  rownames_to_column("Term") %>%
+  mutate(across(where(is.numeric), ~round(., 4))) %>%
+  rename(`F value` = F, `p value` = `p-value`,
+         `Ref.df` = Ref.df)
+
+kable(
+  smooth_table,
+  caption = "Table 10: GAM — smooth term complexity (effective degrees of freedom)"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  ) %>%
+  footnote(
+    general = paste0(
+      "edf ≈ 1 indicates a near-linear smooth (spline penalised back to a straight line). ",
+      "Higher edf indicates genuine non-linearity."
+    )
+  )
+```
+
+The **effective degrees of freedom (edf)** quantify the complexity of each
+smooth:
+
+- An **edf close to 1** means the smooth has been penalised to approximate a
+  straight line — the GAM has effectively recovered the linear specification.
+- Higher edf values (e.g. 3–5) would indicate meaningful non-linearity.
+
+For both `LivingArea` and `DistFromSchool`, the edf values are close to 1,
+confirming that the penalised splines do not require curvature beyond what a
+straight line provides.
+
+---
+
+## GAM Smooth Term Visualisation
+
+```{r gam-smooth-plots, fig.width=14, fig.height=7}
+# Using gratia for ggplot2-native smooth plots
+draw(m6, select = c("s(LivingArea)", "s(DistFromSchool)"),
+     residuals = TRUE) &
+  theme_bw(base_size = 13) &
+  scale_y_continuous(labels = comma)
+```
+
+```{r gam-base-plots, fig.width=14, fig.height=6}
+# Base R GAM plots for reference — standard diagnostic output
+par(mfrow = c(1, 2), mar = c(5, 5, 4, 2))
+plot(m6,
+     shade       = TRUE,
+     shade.col   = "lightblue",
+     seWithMean  = TRUE,
+     pages       = 0,
+     scale       = 0,
+     cex.lab     = 1.3,
+     cex.axis    = 1.1,
+     cex.main    = 1.3,
+     col         = col_blue,
+     lwd         = 2)
+```
+
+In both smooth term plots the fitted curve is nearly a straight line across
+the observed range of each predictor. The 95% confidence bands (shaded) fully
+contain a straight line, providing visual confirmation that non-linear terms
+are not needed. This is consistent with the edf values in Table 10.
+
+---
+
+## Model Comparison Summary
+
+```{r extended-comparison}
+extended_comp <- tibble(
+  Model        = c("M3: Linear (full)", "M5: Polynomial (LivingArea²)", "M6: GAM"),
+  `R²`         = c(glance(m3)$r.squared,
+                   glance(m5)$r.squared,
+                   summary(m6)$r.sq),
+  `Adj R²`     = c(glance(m3)$adj.r.squared,
+                   glance(m5)$adj.r.squared,
+                   summary(m6)$r.sq),
+  AIC          = c(AIC(m3), AIC(m5), AIC(m6)),
+  BIC          = c(BIC(m3), BIC(m5), BIC(m6)),
+  `Res. SE (£)` = c(glance(m3)$sigma,
+                    glance(m5)$sigma,
+                    sqrt(m6$sig2))
+) %>%
+  mutate(
+    across(c(`R²`, `Adj R²`), ~round(., 4)),
+    AIC          = round(AIC, 1),
+    BIC          = round(BIC, 1),
+    `Res. SE (£)` = round(`Res. SE (£)`, 0)
+  )
+
+kable(
+  extended_comp,
+  caption = "Table 11: Comparison of linear, polynomial, and GAM specifications",
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  ) %>%
+  row_spec(1, bold = TRUE, background = "#EAF4FB") %>%
+  footnote(
+    general = "Bold row = preferred model. AIC/BIC penalise for model complexity."
+  )
+```
+
+All three models achieve virtually identical fit ($R^2 \approx 0.888$).
+**M3 has the lowest AIC**, and M6 (GAM) effectively recovers M3's linear
+functional form. The more complex specifications provide no improvement in
+predictive accuracy, and M3 is preferred under Occam's razor: it is the
+simplest model consistent with the data, and its coefficients have direct,
+interpretable economic meanings.
+
+---
+
+# Interaction Test {#interaction}
+
+The prediction plot in Section 4.3 shows parallel fitted lines for the two
+garden groups — a consequence of the additive model structure. We test whether
+allowing the `LivingArea` slope to vary by `Garden` (i.e. a
+`LivingArea × Garden` interaction) improves fit:
+
+```{r interaction-test}
+m3_int <- lm(
+  SalePrice ~ Bedrooms + LivingArea * Garden + GarageCars + DistFromSchool,
+  data = BathHousePrices
+)
+
+anova_int <- anova(m3, m3_int)
+
+kable(
+  tidy(anova_int) %>% mutate(across(where(is.numeric), ~round(., 4))),
+  caption = "Table 12: ANOVA — M3 (additive) vs M3 + LivingArea × Garden"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  )
+```
+
+The interaction term is **not statistically significant** ($p > 0.05$):
+the garden premium does not meaningfully depend on living area in this dataset.
+M3 without the interaction is retained on grounds of parsimony.
+
+---
+
+# Model Diagnostics {#diagnostics}
+
+Before drawing conclusions from M3, we verify the four core assumptions of
+OLS regression: (1) linearity, (2) homoscedasticity, (3) normality of
+residuals, and (4) absence of unduly influential observations.
+
+```{r resid-data}
+m3_resid <- BathHousePrices %>%
+  mutate(
+    fitted     = fitted(m3),
+    resid      = residuals(m3),
+    std_resid  = rstandard(m3),
+    stud_resid = rstudent(m3),
+    cooks_d    = cooks.distance(m3),
+    leverage   = hatvalues(m3)
+  )
+
+n_obs  <- nrow(BathHousePrices)
+n_pred <- length(coef(m3)) - 1  # number of predictors
+```
+
+## Residuals vs Fitted and Q-Q Plot
+
+```{r diag-main, fig.width=14, fig.height=7}
+p_rvf <- ggplot(m3_resid, aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.5) +
+  geom_hline(yintercept = 0, colour = col_red,
+             linetype = "dashed", linewidth = 0.9) +
+  geom_smooth(method = "loess", colour = col_orng,
+              se = FALSE, linewidth = 1.0) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "Residuals vs Fitted (M3)",
+    subtitle = "Orange LOESS curve should be flat if linearity holds",
+    x = "Fitted Values (£)", y = "Residuals (£)"
+  ) +
+  theme_bw(base_size = 13)
+
+p_qq <- ggplot(m3_resid, aes(sample = std_resid)) +
+  stat_qq(alpha = 0.5, colour = col_blue, size = 1.5) +
+  stat_qq_line(colour = col_red, linewidth = 1.0) +
+  labs(
+    title    = "Normal Q-Q Plot of Standardised Residuals",
+    subtitle = "Points should follow the line if normality holds",
+    x = "Theoretical Quantiles", y = "Standardised Residuals"
+  ) +
+  theme_bw(base_size = 13)
+
+p_rvf + p_qq
+```
+
+**Residuals vs Fitted:** The LOESS smoother is approximately flat, indicating
+no systematic non-linearity. There is mild heteroscedasticity — residual spread
+is somewhat larger at lower fitted values — partly driven by the compact
+no-garden subgroup clustered at the low end.
+
+**Q-Q Plot:** Standardised residuals closely follow the normal line, with minor
+departures in the tails. This is acceptable for $n = 350$ and supports the
+normality assumption underpinning confidence intervals and $p$-values.
+
+---
+
+## Scale-Location and Cook's Distance
+
+```{r diag-secondary, fig.width=14, fig.height=7}
+p_sl <- ggplot(m3_resid, aes(x = fitted, y = sqrt(abs(std_resid)))) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.5) +
+  geom_smooth(method = "loess", colour = col_orng,
+              se = FALSE, linewidth = 1.0) +
+  scale_x_continuous(labels = comma) +
+  labs(
+    title    = "Scale-Location Plot",
+    subtitle = "A flat trend indicates homoscedasticity",
+    x = "Fitted Values (£)", y = "√|Standardised Residuals|"
+  ) +
+  theme_bw(base_size = 13)
+
+cooks_threshold <- 4 / n_obs
+
+p_cooks <- ggplot(m3_resid, aes(x = seq_along(cooks_d), y = cooks_d)) +
+  geom_segment(aes(xend = seq_along(cooks_d), yend = 0),
+               colour = col_blue, alpha = 0.4) +
+  geom_point(
+    aes(colour = cooks_d > cooks_threshold),
+    size = 2
+  ) +
+  geom_hline(yintercept = cooks_threshold,
+             colour = col_red, linetype = "dashed") +
+  scale_colour_manual(
+    values = c("FALSE" = col_blue, "TRUE" = col_red),
+    guide  = "none"
+  ) +
+  annotate("text", x = n_obs * 0.85, y = cooks_threshold * 1.1,
+           label = paste0("4/n = ", round(cooks_threshold, 4)),
+           colour = col_red, size = 4) +
+  labs(
+    title    = "Cook's Distance",
+    subtitle = "Red = observations above 4/n influence threshold",
+    x = "Observation Index", y = "Cook's Distance"
+  ) +
+  theme_bw(base_size = 13)
+
+p_sl + p_cooks
+```
+
+```{r influential-obs}
+influential <- m3_resid %>%
+  filter(cooks_d > cooks_threshold) %>%
+  select(SalePrice, Bedrooms, LivingArea, Garden, GarageCars,
+         DistFromSchool, fitted, resid, cooks_d, leverage) %>%
+  mutate(across(where(is.numeric), ~round(., 3))) %>%
+  arrange(desc(cooks_d))
+
+kable(
+  influential,
+  caption = paste0("Table 13: Observations exceeding Cook's distance threshold (4/n = ",
+                   round(cooks_threshold, 4), ")"),
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  )
+```
+
+**Scale-Location:** The upward trend at lower fitted values confirms mild
+heteroscedasticity. This does not bias the coefficient estimates (OLS is still
+consistent), but suggests that standard errors may be slightly underestimated
+at the lower end of the price range; robust standard errors could be used as
+a sensitivity check in future work.
+
+**Cook's Distance:** Several observations exceed the $4/n$ threshold but none
+are extreme outliers (all Cook's values are small in absolute terms), suggesting
+no single observation unduly distorts M3's estimates.
+
+---
+
+## Residuals by Predictor
+
+```{r resid-by-pred, fig.width=14, fig.height=14}
+r_la <- ggplot(m3_resid, aes(x = LivingArea, y = resid)) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.5) +
+  geom_hline(yintercept = 0, colour = col_red,
+             linetype = "dashed", linewidth = 0.8) +
+  geom_smooth(method = "loess", colour = col_orng,
+              se = FALSE, linewidth = 1.0) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Residuals vs Living Area",
+       x = "Living Area (sq ft)", y = "Residuals (£)") +
+  theme_bw(base_size = 12)
+
+r_dist <- ggplot(m3_resid, aes(x = DistFromSchool, y = resid)) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.5) +
+  geom_hline(yintercept = 0, colour = col_red,
+             linetype = "dashed", linewidth = 0.8) +
+  geom_smooth(method = "loess", colour = col_orng,
+              se = FALSE, linewidth = 1.0) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Residuals vs Distance from School",
+       x = "Distance from School (km)", y = "Residuals (£)") +
+  theme_bw(base_size = 12)
+
+r_bed <- ggplot(m3_resid, aes(x = Bedrooms, y = resid)) +
+  geom_point(alpha = 0.4, colour = col_blue, size = 1.5) +
+  geom_hline(yintercept = 0, colour = col_red,
+             linetype = "dashed", linewidth = 0.8) +
+  geom_smooth(method = "loess", colour = col_orng,
+              se = FALSE, linewidth = 1.0) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Residuals vs Bedrooms",
+       x = "Number of Bedrooms", y = "Residuals (£)") +
+  theme_bw(base_size = 12)
+
+r_gard <- ggplot(m3_resid, aes(x = Garden, y = resid, fill = Garden)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_hline(yintercept = 0, colour = col_red,
+             linetype = "dashed", linewidth = 0.8) +
+  scale_fill_manual(values = c("No" = "#E07070", "Yes" = col_blue)) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Residuals by Garden Status",
+       x = "Large Garden", y = "Residuals (£)") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "none")
+
+(r_la + r_dist) / (r_bed + r_gard)
+```
+
+No systematic patterns are visible against `LivingArea` or `DistFromSchool`.
+The `Bedrooms` plot shows a minor V-shape at extreme values (0 and 4 bedrooms),
+but these categories each contain fewer than 3 observations. Residuals by
+`Garden` are centred near zero for both groups, confirming that the garden
+dummy is correctly capturing the group-mean difference.
+
+---
+
+## Formal Assumption Tests
+
+```{r formal-tests}
+# Shapiro-Wilk test for normality of residuals
+sw_test <- shapiro.test(residuals(m3))
+
+# Breusch-Pagan test for heteroscedasticity
+bp_test <- bptest(m3)
+
+formal_tests <- tibble(
+  Test        = c("Shapiro-Wilk (normality)", "Breusch-Pagan (homoscedasticity)"),
+  Statistic   = c(round(sw_test$statistic, 4), round(bp_test$statistic, 4)),
+  df          = c(NA, bp_test$parameter),
+  `p value`   = c(round(sw_test$p.value, 4), round(bp_test$p.value, 4)),
+  Conclusion  = c(
+    ifelse(sw_test$p.value > 0.05, "Fail to reject H₀ (normality adequate)",
+           "Reject H₀ (non-normality detected)"),
+    ifelse(bp_test$p.value > 0.05, "Fail to reject H₀ (homoscedasticity adequate)",
+           "Reject H₀ (heteroscedasticity detected)")
+  )
+)
+
+kable(
+  formal_tests,
+  caption = "Table 14: Formal assumption tests for M3 residuals"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  )
+```
+
+---
+
+## Variance Inflation Factors (Multicollinearity)
+
+```{r vif-table}
+vif_vals <- vif(m3)
+
+vif_table <- tibble(
+  Predictor = names(vif_vals),
+  VIF       = round(vif_vals, 3),
+  Concern   = case_when(
+    VIF >= 10 ~ "High (problematic)",
+    VIF >= 5  ~ "Moderate (monitor)",
+    TRUE      ~ "Low (acceptable)"
+  )
+)
+
+kable(
+  vif_table,
+  caption = "Table 15: Variance Inflation Factors for M3"
+) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  ) %>%
+  footnote(
+    general = "VIF > 10 = high multicollinearity; 5–10 = moderate; < 5 = acceptable."
+  )
+```
+
+Despite the strong bivariate correlation between `LivingArea` and
+`DistFromSchool` ($r = 0.80$, Table 3), all VIFs are below 5, indicating
+that multicollinearity is not severe enough to destabilise M3's coefficient
+estimates. This is because the two predictors are not perfectly collinear —
+the residual variation in each after conditioning on the other is sufficient
+for precise partial-effect estimation.
+
+---
+
+# Conclusions {#conclusions}
+
+Our preferred model (M3) explains **88.8%** of the variation in Bath sale
+prices ($R^2 = 0.888$, Adj $R^2 = 0.886$, RSE = £43,428) using five readily
+observable property characteristics. More flexible alternatives — a quadratic
+polynomial and a Generalised Additive Model — were tested and found not to
+improve fit, confirming that the linear specification is adequate for this
+dataset and sample size.
+
+```{r final-coef-table}
+ci_mat <- confint(m3)
+ci <- tibble(
+  term     = rownames(ci_mat),
+  CI_lower = ci_mat[, 1],
+  CI_upper = ci_mat[, 2]
+)
+
+tidy(m3) %>%
+  left_join(ci, by = "term") %>%
+  mutate(
+    term = recode(term,
+                  "(Intercept)" = "Intercept",
+                  "GardenYes"   = "Garden: Yes (vs No)"),
+    Sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ ""
+    ),
+    across(c(estimate, std.error, CI_lower, CI_upper), ~round(., 0)),
+    statistic = round(statistic, 3),
+    p.value   = round(p.value, 4)
+  ) %>%
+  select(term, estimate, CI_lower, CI_upper, std.error, statistic, p.value, Sig) %>%
+  kable(
+    col.names   = c("Term", "Estimate (£)", "95% CI Lower", "95% CI Upper",
+                    "Std. Error", "t value", "p value", ""),
+    caption     = "Table 16: Final model (M3) — coefficients with 95% confidence intervals",
+    format.args = list(big.mark = ",")
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE
+  ) %>%
+  footnote(
+    general = "*** p < 0.001 | ** p < 0.01 | * p < 0.05  |  R² = 0.888, Adj R² = 0.886, RSE = £43,428"
+  )
+```
+
+The five key findings, with 95% confidence intervals, are:
+
+1. **Garden presence** is the dominant price driver: a large garden adds
+   approximately **£209,000** (95% CI: £190k–£229k), adjusted for all other
+   variables. This premium reflects both the scarcity of outdoor space in
+   Bath's historic street pattern and the strong demand from family buyers for
+   suburban properties.
+
+2. **Living area** contributes **£125 per square foot** (95% CI: £107–£142).
+   A 100 sq ft increase — roughly an additional box room — is worth ~£12,500,
+   and a 500 sq ft increase (a large open-plan extension) ~£62,500.
+
+3. **Garage capacity** adds approximately **£32,000 per parking space** (95%
+   CI: £24k–£40k). Parking commands a significant premium in Bath given the
+   city's heritage conservation constraints, restricted road network, and
+   limited off-street provision.
+
+4. **Distance from school** has a positive effect of **+£10,000 per km** (95%
+   CI: £4,200–£15,800). This effect almost certainly proxies for property type
+   and location rather than directly reflecting school proximity — larger
+   suburban homes (which attract higher prices) tend to sit further from
+   city-centre schools. Causal interpretation should be resisted.
+
+5. **Bedrooms** has a negative adjusted effect of **−£22,000 per bedroom**
+   (95% CI: −£32k to −£11k) when living area is held constant. For a fixed
+   floor area, additional bedrooms mean smaller rooms, which reduces appeal to
+   a range of buyers — a pattern widely documented in UK property market
+   research.
+
+---
+
+## Limitations and Further Work
+
+Several limitations of this analysis warrant acknowledgement:
+
+- **Temporal scope:** The dataset covers 2022 transactions only. Bath property
+  prices are sensitive to national interest rate movements (the Bank of England
+  raised base rates steeply during 2022–2023) and local planning decisions.
+  Generalisation to other time periods should be treated cautiously.
+
+- **Sample imbalance:** Only 32 properties (9.1%) have no large garden, which
+  contributes to the mild heteroscedasticity and means that the no-garden
+  subgroup's estimates carry wider uncertainty than the model's average
+  standard errors imply. Heteroscedasticity-consistent (HC3) standard errors
+  would be a useful robustness check.
+
+- **Multicollinearity:** `LivingArea` and `DistFromSchool` are strongly
+  correlated ($r = 0.80$). Although VIFs are within acceptable bounds, the
+  two coefficients trade off against each other and the unexpected positive
+  sign on `DistFromSchool` is a likely consequence of this collinearity.
+
+- **Omitted variables:** The model omits property type (detached vs flat),
+  age, condition, interior specification, proximity to Bath city centre and
+  rail links, and local amenity scores. Including these covariates would likely
+  both improve $R^2$ and reduce the residual confounding currently absorbed by
+  `DistFromSchool`.
+
+- **Spatial structure:** Properties closer together in Bath will tend to be
+  more similar in price than properties far apart (spatial autocorrelation).
+  Postcode-level fixed effects or spatially-weighted regression could be used
+  in future work to account for this.
+
+---
+
+# References
+
+1. Wood, S.N. (2017). *Generalized Additive Models: An Introduction with R*
+   (2nd ed.). Chapman and Hall/CRC.
+
+2. Weisberg, S. (2014). *Applied Linear Regression* (4th ed.). Wiley.
+
+3. James, G., Witten, D., Hastie, T. & Tibshirani, R. (2021). *An Introduction
+   to Statistical Learning* (2nd ed.). Springer.
+
+4. R Core Team (2024). *R: A Language and Environment for Statistical
+   Computing.* R Foundation for Statistical Computing.
+
+5. Wickham, H. et al. (2019). *Welcome to the tidyverse.* Journal of Open
+   Source Software, 4(43), 1686.
+
+6. Simpson, G.L. (2023). *gratia: Graceful ggplot-Based Graphics and Other
+   Functions for GAMs.* R package. CRAN.
+
+7. Zeileis, A. & Hothorn, T. (2002). Diagnostic Checking in Regression
+   Relationships. *R News*, 2(3), 7–10.
+
+8. Fox, J. & Weisberg, S. (2019). *An R Companion to Applied Regression*
+   (3rd ed.). Sage.
